@@ -1,8 +1,9 @@
 import Foundation
 import CoreGraphics
+import CryptoKit
 
 struct Match: Identifiable, Hashable {
-    let id = UUID()
+    var id: String { url.path }  // stable across list rebuilds, so thumbnails keep their state
     let url: URL
     let score: Float
 }
@@ -15,14 +16,23 @@ final class EmbeddingCache {
     private var handle: FileHandle?
     private(set) var entries: [String: [[Float]]] = [:]
 
-    init(sourceRoot: URL) {
+    /// One cache file per source folder.
+    static func fileURL(for sourceRoot: URL) -> URL {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("DadFinder", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        // one cache per source folder
         let key = sourceRoot.path.data(using: .utf8)!.base64EncodedString()
             .replacingOccurrences(of: "/", with: "_")
-        fileURL = dir.appendingPathComponent("cache-\(key.suffix(40)).bin")
+        return dir.appendingPathComponent("cache-\(key.suffix(40)).bin")
+    }
+
+    /// Deletes the saved scan results for a source folder.
+    static func delete(for sourceRoot: URL) {
+        try? FileManager.default.removeItem(at: fileURL(for: sourceRoot))
+    }
+
+    init(sourceRoot: URL) {
+        fileURL = Self.fileURL(for: sourceRoot)
         loadExisting()
         if !FileManager.default.fileExists(atPath: fileURL.path) {
             FileManager.default.createFile(atPath: fileURL.path, contents: nil)
@@ -86,12 +96,41 @@ final class ScanModel: ObservableObject {
     @Published var processed = 0
     @Published var skippedFromCache = 0
     @Published var allScores: [String: Float] = [:]  // path -> best score
-    @Published var threshold: Float = 0.35
+    @Published var threshold: Float = 0.35 { didSet { if threshold != oldValue { invalidateDuplicates() } } }
+    /// Copy filter, applied after the scan. At or below `threshold` means "all matches".
+    @Published var copyMinScore: Float = 0.2 { didSet { if copyMinScore != oldValue { invalidateDuplicates() } } }
+    @Published var dupMode: DupMode = .off { didSet { if dupMode != oldValue { invalidateDuplicates() } } }
+    @Published var dupChecking = false
+    @Published var dupProgress = 0
+    @Published var dupTotal = 0
+    @Published var dupChecked = false
+    @Published var duplicatePaths: Set<String> = []
+    @Published var copyTotal = 0
+
+    enum DupMode: String, CaseIterable, Identifiable {
+        case off = "Copy all"
+        case exact = "Skip exact copies"
+        case near = "Skip exact and near-identical copies"
+        var id: String { rawValue }
+    }
+
+    // Hash caches survive re-checks, so changing a slider and re-checking is fast.
+    private var exactHashes: [String: String] = [:]
+    private var visualHashes: [String: UInt64] = [:]
+    private var dupTask: Task<Void, Never>?
     @Published var copied = 0
     @Published var copyDone = false
 
-    var sampleEmbeddings: [[Float]] = []
+    /// Sample faces per person. Changing samples or mode re-scores every
+    /// photo from the faces kept in memory; no re-scan needed.
+    var personEmbeddings: [[[Float]]] = [] { didSet { rescore() } }
+    @Published var matchMode: MatchMode = .any { didSet { if matchMode != oldValue { rescore() } } }
+    var hasSamples: Bool { personEmbeddings.contains { !$0.isEmpty } }
+    /// Faces of every scanned photo that has at least one face.
+    private var faceStore: [String: [[Float]]] = [:]
     private var scanTask: Task<Void, Never>?
+    private var discardOnFinish = false
+    private var generation = 0  // ignores late finishes from an earlier scan
 
     var matches: [Match] {
         allScores.filter { $0.value >= threshold }
@@ -99,9 +138,99 @@ final class ScanModel: ObservableObject {
             .sorted { $0.score > $1.score }
     }
 
+    /// Matches at or above the copy filter, best first.
+    var copyFiltered: [Match] {
+        let cutoff = max(copyMinScore, threshold)
+        return matches.filter { $0.score >= cutoff }
+    }
+
+    /// What the Copy button copies: the filtered matches, minus duplicates when checked.
+    var copyCandidates: [Match] {
+        let list = copyFiltered
+        guard dupMode != .off, dupChecked else { return list }
+        return list.filter { !duplicatePaths.contains($0.url.path) }
+    }
+
+    var copyReady: Bool { phase == .done && !dupChecking && (dupMode == .off || dupChecked) }
+
+    private func invalidateDuplicates() {
+        dupTask?.cancel()
+        dupChecking = false
+        dupChecked = false
+        duplicatePaths = []
+    }
+
+    /// Finds duplicates among the filtered matches. In each group the
+    /// highest-confidence photo is kept and the rest are marked duplicate.
+    func findDuplicates() {
+        invalidateDuplicates()
+        let list = copyFiltered
+        let mode = dupMode
+        guard mode != .off else { return }
+        dupChecking = true
+        dupProgress = 0
+        dupTotal = list.count
+        var exactCache = exactHashes
+        var visualCache = visualHashes
+        dupTask = Task {
+            var keptExact = Set<String>()
+            var keptVisual: [UInt64] = []
+            var dups = Set<String>()
+            for (n, m) in list.enumerated() {
+                if Task.isCancelled { return }
+                let path = m.url.path
+                let needVisual = mode == .near && visualCache[path] == nil
+                if exactCache[path] == nil || needVisual {
+                    let (e, v) = await Task.detached(priority: .userInitiated) {
+                        (exactCache[path] == nil ? DuplicateHasher.exact(url: m.url) : nil,
+                         needVisual ? DuplicateHasher.visual(url: m.url) : nil)
+                    }.value
+                    if let e { exactCache[path] = e }
+                    if let v { visualCache[path] = v }
+                }
+                var isDup = false
+                if let e = exactCache[path] {
+                    if keptExact.contains(e) { isDup = true }
+                }
+                if !isDup, mode == .near, let v = visualCache[path] {
+                    isDup = keptVisual.contains { DuplicateHasher.distance($0, v) <= DuplicateHasher.nearLimit }
+                }
+                if isDup {
+                    dups.insert(path)
+                } else {
+                    if let e = exactCache[path] { keptExact.insert(e) }
+                    if let v = visualCache[path] { keptVisual.append(v) }
+                }
+                self.dupProgress = n + 1
+            }
+            if Task.isCancelled { return }
+            self.exactHashes = exactCache
+            self.visualHashes = visualCache
+            self.duplicatePaths = dups
+            self.dupChecked = true
+            self.dupChecking = false
+        }
+    }
+
     static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "bmp"]
 
     func cancel() { scanTask?.cancel() }
+
+    /// Stops the scan and throws away its results and saved cache,
+    /// so the next scan of this folder starts from zero.
+    func stop(source: URL?) {
+        if let task = scanTask {
+            discardOnFinish = true
+            task.cancel()
+        } else if let source {
+            EmbeddingCache.delete(for: source)
+        }
+        allScores = [:]
+        processed = 0
+        totalFiles = 0
+        skippedFromCache = 0
+        phase = .idle
+    }
 
     func start(source: URL, engine: FaceEngine) {
         scanTask?.cancel()
@@ -109,8 +238,11 @@ final class ScanModel: ObservableObject {
         processed = 0
         skippedFromCache = 0
         allScores = [:]
+        faceStore = [:]
         copyDone = false
-        let samples = sampleEmbeddings
+        discardOnFinish = false
+        generation += 1
+        let gen = generation
 
         scanTask = Task {
             let files: [URL] = await Task.detached(priority: .userInitiated) {
@@ -126,6 +258,10 @@ final class ScanModel: ObservableObject {
                 return found
             }.value
 
+            if Task.isCancelled {
+                self.finishCancelled(source: source, gen: gen)
+                return
+            }
             self.totalFiles = files.count
             self.phase = .scanning
 
@@ -137,7 +273,7 @@ final class ScanModel: ObservableObject {
             for url in files {
                 if let faces = cache.entries[url.path] {
                     cachedHits += 1
-                    self.record(path: url.path, faces: faces, samples: samples)
+                    self.record(path: url.path, faces: faces)
                 } else {
                     pending.append(url)
                 }
@@ -167,28 +303,53 @@ final class ScanModel: ObservableObject {
                     if Task.isCancelled { break }
                     if let (path, faces) = result {
                         cache.append(path: path, faces: faces)
-                        self.record(path: path, faces: faces, samples: samples)
+                        self.record(path: path, faces: faces)
                         self.processed += 1
                     }
                     addNext()
                 }
             }
             cache.close()
-            if !Task.isCancelled { self.phase = .done }
+            if Task.isCancelled {
+                self.finishCancelled(source: source, gen: gen)
+            } else if gen == self.generation {
+                self.phase = .done
+                self.scanTask = nil
+            }
         }
     }
 
-    private func record(path: String, faces: [[Float]], samples: [[Float]]) {
-        var best: Float = -1
-        for f in faces {
-            for s in samples { best = max(best, FaceEngine.cosine(f, s)) }
+    private func finishCancelled(source: URL, gen: Int) {
+        guard gen == generation else { return }
+        if discardOnFinish {
+            EmbeddingCache.delete(for: source)
+            discardOnFinish = false
         }
-        if best > 0.15 { allScores[path] = best }  // keep low scores out of memory/UI
+        scanTask = nil
+    }
+
+    private func record(path: String, faces: [[Float]]) {
+        guard !faces.isEmpty else { return }
+        faceStore[path] = faces
+        let score = MatchScorer.score(faces: faces, people: personEmbeddings, mode: matchMode)
+        if score > 0.15 { allScores[path] = score }  // keep low scores out of memory/UI
+    }
+
+    /// Re-scores all scanned photos against the current samples and mode.
+    private func rescore() {
+        invalidateDuplicates()
+        var scores: [String: Float] = [:]
+        for (path, faces) in faceStore {
+            let score = MatchScorer.score(faces: faces, people: personEmbeddings, mode: matchMode)
+            if score > 0.15 { scores[path] = score }
+        }
+        allScores = scores
     }
 
     /// Copies current matches into `dest`, never touching originals.
     func copyMatches(to dest: URL) {
-        let toCopy = matches
+        let toCopy = copyCandidates
+        copyTotal = toCopy.count
         copied = 0
         copyDone = false
         Task.detached(priority: .userInitiated) {
@@ -213,4 +374,43 @@ final class ScanModel: ObservableObject {
             await MainActor.run { self.copyDone = true }
         }
     }
+}
+
+/// File hashes for duplicate detection.
+enum DuplicateHasher {
+    /// Max bit difference between two visual hashes to count as near-identical.
+    static let nearLimit = 4
+
+    /// SHA-256 of the file bytes: equal only for byte-identical copies.
+    static func exact(url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 64-bit difference hash (dHash) of a 9x8 grayscale thumbnail. Survives
+    /// resizing, re-compression and small edits; EXIF rotation is applied first.
+    static func visual(url: URL) -> UInt64? {
+        guard let img = ImageLoader.load(url: url, maxPixel: 256) else { return nil }
+        let w = 9, h = 8
+        var px = [UInt8](repeating: 0, count: w * h)
+        let ok = px.withUnsafeMutableBytes { buf -> Bool in
+            guard let ctx = CGContext(data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                      bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            ctx.interpolationQuality = .medium
+            ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard ok else { return nil }
+        var hash: UInt64 = 0
+        for y in 0..<h {
+            for x in 0..<(w - 1) {
+                hash <<= 1
+                if px[y * w + x] > px[y * w + x + 1] { hash |= 1 }
+            }
+        }
+        return hash
+    }
+
+    static func distance(_ a: UInt64, _ b: UInt64) -> Int { (a ^ b).nonzeroBitCount }
 }
